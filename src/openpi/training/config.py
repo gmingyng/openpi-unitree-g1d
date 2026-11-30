@@ -815,14 +815,14 @@ _CONFIGS = [
         weight_loader=weight_loaders.CheckpointWeightLoader("/data/disk40G/zhoumy/openpi/checkpoints/pi05_base/params"),
         
         ema_decay=0.99,
-        batch_size = 192,
+        batch_size = 168,
         fsdp_devices = 4,
         # Number of workers to use for the data loader. Increasing this number will speed up data loading but
         # will increase memory and CPU usage.
         num_workers = 4,
         log_interval = 100,
         save_interval = 500,
-        keep_period = 5000,
+        keep_period = 1500,
         
         # Below you can define other hyperparameters like the learning rate, number of training steps, etc.
         # Check the base TrainConfig class for a full list of available hyperparameters.
