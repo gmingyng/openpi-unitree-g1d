@@ -822,7 +822,7 @@ _CONFIGS = [
         num_workers = 4,
         log_interval = 100,
         save_interval = 500,
-        keep_period = 1500,
+        keep_period = 2000,
         
         # Below you can define other hyperparameters like the learning rate, number of training steps, etc.
         # Check the base TrainConfig class for a full list of available hyperparameters.
