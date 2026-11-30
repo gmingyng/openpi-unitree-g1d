@@ -67,6 +67,7 @@ class Pi0(_model.BaseModel):
     def __init__(self, config: pi0_config.Pi0Config, rngs: nnx.Rngs):
         super().__init__(config.action_dim, config.action_horizon, config.max_token_len)
         self.pi05 = config.pi05
+        self.ttrtc_max_delay = config.ttrtc_max_delay
         paligemma_config = _gemma.get_config(config.paligemma_variant)
         action_expert_config = _gemma.get_config(config.action_expert_variant)
         # TODO: rewrite gemma in NNX. For now, use bridge.
@@ -138,12 +139,12 @@ class Pi0(_model.BaseModel):
 
     @at.typecheck
     def embed_suffix(
-        self, obs: _model.Observation, noisy_actions: _model.Actions, timestep: at.Float[at.Array, " b"]
+        self, obs: _model.Observation, noisy_actions: _model.Actions, timestep: at.Float[at.Array, "b *axes"]
     ) -> tuple[
         at.Float[at.Array, "b s emb"],
         at.Bool[at.Array, "b s"],
         at.Bool[at.Array, " s"],
-        at.Float[at.Array, "b emb"] | None,
+        at.Float[at.Array, "b *axes emb"] | None,
     ]:
         input_mask = []
         ar_mask = []
@@ -158,7 +159,9 @@ class Pi0(_model.BaseModel):
 
         action_tokens = self.action_in_proj(noisy_actions)
         # embed timestep using sine-cosine positional encoding with sensitivity in the range [0, 1]
-        time_emb = posemb_sincos(timestep, self.action_in_proj.out_features, min_period=4e-3, max_period=4.0)
+        time_emb = posemb_sincos(
+            timestep.reshape(-1), self.action_in_proj.out_features, min_period=4e-3, max_period=4.0
+        ).reshape(*timestep.shape, -1)
         if self.pi05:
             # time MLP (for adaRMS)
             time_emb = self.time_mlp_in(time_emb)
@@ -189,6 +192,11 @@ class Pi0(_model.BaseModel):
     def compute_loss(
         self, rng: at.KeyArrayLike, observation: _model.Observation, actions: _model.Actions, *, train: bool = False
     ) -> at.Float[at.Array, "*b ah"]:
+        if self.ttrtc_max_delay:
+            return self.compute_loss_ttrtc(rng, observation, actions, train=train)
+        return self.compute_loss_standard(rng, observation, actions, train=train)
+
+    def compute_loss_standard(self, rng, observation, actions, *, train=False):
         preprocess_rng, noise_rng, time_rng = jax.random.split(rng, 3)
         observation = _model.preprocess_observation(preprocess_rng, observation, train=train)
 
@@ -199,6 +207,26 @@ class Pi0(_model.BaseModel):
         x_t = time_expanded * noise + (1 - time_expanded) * actions
         u_t = noise - actions
 
+        velocity = self._training_velocity(observation, x_t, time)
+        return jnp.mean(jnp.square(velocity - u_t), axis=-1)
+
+    def compute_loss_ttrtc(self, rng, observation, actions, *, train=False):
+        """Train the flow on the noisy postfix conditioned on committed clean actions."""
+        preprocess_rng, noise_rng, time_rng, delay_rng = jax.random.split(rng, 4)
+        observation = _model.preprocess_observation(preprocess_rng, observation, train=train)
+        batch, horizon, _ = actions.shape
+        delay = jax.random.randint(delay_rng, (batch, 1), 0, self.ttrtc_max_delay + 1)
+        postfix = jnp.arange(horizon) >= delay
+        time = jax.random.beta(time_rng, 1.5, 1, (batch, 1)) * 0.999 + 0.001
+        token_time = jnp.where(postfix, time, 0.0)
+        noise = jax.random.normal(noise_rng, actions.shape)
+        x_t = actions + token_time[..., None] * (noise - actions)
+        velocity = self._training_velocity(observation, x_t, token_time)
+        loss = jnp.mean(jnp.square(velocity - (noise - actions)), axis=-1)
+        # The trainer averages the returned array over all rows.
+        return jnp.where(postfix, loss, 0.0) / jnp.mean(postfix)
+
+    def _training_velocity(self, observation, x_t, time):
         # one big forward pass of prefix + suffix at once
         prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
         suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(observation, x_t, time)
@@ -209,25 +237,12 @@ class Pi0(_model.BaseModel):
         (prefix_out, suffix_out), _ = self.PaliGemma.llm(
             [prefix_tokens, suffix_tokens], mask=attn_mask, positions=positions, adarms_cond=[None, adarms_cond]
         )
-        v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
+        return self.action_out_proj(suffix_out[:, -self.action_horizon :])
 
-        return jnp.mean(jnp.square(v_t - u_t), axis=-1)
-
-    @override
-    def sample_actions(
-        self,
-        rng: at.KeyArrayLike,
-        observation: _model.Observation,
-        *,
-        num_steps: int | at.Int[at.Array, ""] = 10,
-        rtc_prefix=None,
-        rtc_weights=None,
-        noise: at.Float[at.Array, "b ah ad"] | None = None,
-    ) -> _model.Actions:
+    def _sampling_context(self, rng, observation, noise):
         observation = _model.preprocess_observation(None, observation, train=False)
         # note that we use the convention more common in diffusion literature, where t=1 is noise and t=0 is the target
         # distribution. yes, this is the opposite of the pi0 paper, and I'm sorry.
-        dt = -1.0 / num_steps
         batch_size = observation.state.shape[0]
         if noise is None:
             noise = jax.random.normal(rng, (batch_size, self.action_horizon, self.action_dim))
@@ -240,7 +255,7 @@ class Pi0(_model.BaseModel):
 
         def velocity(x_t, time):
             suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(
-                observation, x_t, jnp.broadcast_to(time, batch_size)
+                observation, x_t, time
             )
             # `suffix_attn_mask` is shape (b, suffix_len, suffix_len) indicating how the suffix tokens can attend to each
             # other
@@ -269,25 +284,53 @@ class Pi0(_model.BaseModel):
             assert prefix_out is None
             return self.action_out_proj(suffix_out[:, -self.action_horizon :])
 
+        return noise, velocity
+
+    @staticmethod
+    def _integrate(noise, num_steps, advance):
+        dt = -1.0 / num_steps
+
         def step(carry):
-            x_t, time = carry
-            if rtc_prefix is None:
-                v_t = velocity(x_t, time)
-            else:
-                def predict_clean(x):
-                    v = velocity(x, time)
-                    return x - time * v, v
+            x, time = carry
+            return advance(x, time, dt), time + dt
 
-                clean, pullback, v_t = jax.vjp(predict_clean, x_t, has_aux=True)
-                residual = rtc_weights * (rtc_prefix - clean)
-                gain = jnp.minimum(5.0, (time**2 + (1-time)**2) / jnp.maximum(time*(1-time), 1e-8))
-                v_t = v_t - gain * pullback(residual)[0]
-            return x_t + dt * v_t, time + dt
+        result, _ = jax.lax.while_loop(lambda carry: carry[1] >= -dt / 2, step, (noise, 1.0))
+        return result
 
-        def cond(carry):
-            x_t, time = carry
-            # robust to floating-point error
-            return time >= -dt / 2
+    @override
+    def sample_actions(self, rng, observation, *, num_steps=10, noise=None):
+        noise, velocity = self._sampling_context(rng, observation, noise)
 
-        x_0, _ = jax.lax.while_loop(cond, step, (noise, 1.0))
-        return x_0
+        def advance(x, time, dt):
+            return x + dt * velocity(x, jnp.broadcast_to(time, x.shape[:1]))
+
+        return self._integrate(noise, num_steps, advance)
+
+    def sample_actions_rtc(self, rng, observation, *, rtc_prefix, rtc_weights, num_steps=10, noise=None):
+        """Guide each flow step toward the overlapping plan using a vector-Jacobian product."""
+        noise, velocity = self._sampling_context(rng, observation, noise)
+
+        def advance(x, time, dt):
+            def predict_clean(current):
+                v = velocity(current, jnp.broadcast_to(time, current.shape[:1]))
+                return current - time * v, v
+
+            clean, pullback, v = jax.vjp(predict_clean, x, has_aux=True)
+            residual = rtc_weights * (rtc_prefix - clean)
+            gain = jnp.minimum(5.0, (time**2 + (1-time)**2) / jnp.maximum(time*(1-time), 1e-8))
+            return x + dt * (v - gain * pullback(residual)[0])
+
+        return self._integrate(noise, num_steps, advance)
+
+    def sample_actions_ttrtc(self, rng, observation, *, rtc_prefix, rtc_delay, num_steps=10, noise=None):
+        """Hold the committed prefix at clean time and integrate only the learned postfix."""
+        noise, velocity = self._sampling_context(rng, observation, noise)
+        delay = jnp.broadcast_to(jnp.asarray(rtc_delay).reshape(-1, 1), (noise.shape[0], 1))
+        fixed = jnp.arange(self.action_horizon) < delay
+        initial = jnp.where(fixed[..., None], rtc_prefix, noise)
+
+        def advance(x, time, dt):
+            v = velocity(x, jnp.where(fixed, 0.0, time))
+            return jnp.where(fixed[..., None], rtc_prefix, x + dt * v)
+
+        return self._integrate(initial, num_steps, advance)

@@ -111,6 +111,9 @@ class PI0Pytorch(nn.Module):
         torch.set_float32_matmul_precision("high")
         if config.pytorch_compile_mode is not None:
             self.sample_actions = torch.compile(self.sample_actions, mode=config.pytorch_compile_mode)
+            self.sample_actions_rtc = torch.compile(self.sample_actions_rtc, mode=config.pytorch_compile_mode)
+            if config.ttrtc_max_delay:
+                self.sample_actions_ttrtc = torch.compile(self.sample_actions_ttrtc, mode=config.pytorch_compile_mode)
 
         # Initialize gradient checkpointing flag
         self.gradient_checkpointing_enabled = False
@@ -263,9 +266,9 @@ class PI0Pytorch(nn.Module):
 
         # Embed timestep using sine-cosine positional encoding with sensitivity in the range [0, 1]
         time_emb = create_sinusoidal_pos_embedding(
-            timestep, self.action_in_proj.out_features, min_period=4e-3, max_period=4.0, device=timestep.device
+            timestep.reshape(-1), self.action_in_proj.out_features, min_period=4e-3, max_period=4.0, device=timestep.device
         )
-        time_emb = time_emb.type(dtype=timestep.dtype)
+        time_emb = time_emb.reshape(*timestep.shape, -1).type(dtype=timestep.dtype)
 
         # Fuse timestep + action information using an MLP
         def action_proj_func(noisy_actions):
@@ -316,7 +319,12 @@ class PI0Pytorch(nn.Module):
 
     def forward(self, observation, actions, noise=None, time=None) -> Tensor:
         """Do a full training forward pass and compute the loss (batch_size x num_steps x num_motors)"""
-        images, img_masks, lang_tokens, lang_masks, state = self._preprocess_observation(observation, train=True)
+        if self.config.ttrtc_max_delay:
+            return self.compute_loss_ttrtc(observation, actions, noise, time)
+        return self.compute_loss_standard(observation, actions, noise, time)
+
+    def compute_loss_standard(self, observation, actions, noise=None, time=None):
+        inputs = self._preprocess_observation(observation, train=True)
 
         if noise is None:
             noise = self.sample_noise(actions.shape, actions.device)
@@ -328,6 +336,27 @@ class PI0Pytorch(nn.Module):
         x_t = time_expanded * noise + (1 - time_expanded) * actions
         u_t = noise - actions
 
+        velocity = self._training_velocity(inputs, x_t, time)
+        return F.mse_loss(u_t, velocity, reduction="none")
+
+    def compute_loss_ttrtc(self, observation, actions, noise=None, time=None):
+        """Train the flow on the noisy postfix conditioned on committed clean actions."""
+        inputs = self._preprocess_observation(observation, train=True)
+        batch, horizon, _ = actions.shape
+        delay = torch.randint(self.config.ttrtc_max_delay + 1, (batch, 1), device=actions.device)
+        postfix = torch.arange(horizon, device=actions.device) >= delay
+        if time is None:
+            time = self.sample_time(batch, actions.device)
+        if noise is None:
+            noise = self.sample_noise(actions.shape, actions.device)
+        token_time = torch.where(postfix, time[:, None], 0.0)
+        x_t = actions + token_time[..., None] * (noise - actions)
+        velocity = self._training_velocity(inputs, x_t, token_time)
+        loss = F.mse_loss(noise - actions, velocity, reduction="none")
+        return torch.where(postfix[..., None], loss, 0.0) / postfix.float().mean()
+
+    def _training_velocity(self, inputs, x_t, time):
+        images, img_masks, lang_tokens, lang_masks, state = inputs
         prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(images, img_masks, lang_tokens, lang_masks)
         suffix_embs, suffix_pad_masks, suffix_att_masks, adarms_cond = self.embed_suffix(state, x_t, time)
         if (
@@ -369,13 +398,9 @@ class PI0Pytorch(nn.Module):
         def action_out_proj_func(suffix_out):
             return self.action_out_proj(suffix_out)
 
-        v_t = self._apply_checkpoint(action_out_proj_func, suffix_out)
+        return self._apply_checkpoint(action_out_proj_func, suffix_out)
 
-        return F.mse_loss(u_t, v_t, reduction="none")
-
-    @torch.no_grad()
-    def sample_actions(self, device, observation, noise=None, num_steps=10, rtc_prefix=None, rtc_weights=None) -> Tensor:
-        """Do a full inference forward and compute the action (batch_size x num_steps x num_motors)"""
+    def _sampling_context(self, device, observation, noise):
         bsize = observation.state.shape[0]
         if noise is None:
             actions_shape = (bsize, self.config.action_horizon, self.config.action_dim)
@@ -399,28 +424,60 @@ class PI0Pytorch(nn.Module):
             use_cache=True,
         )
 
-        dt = -1.0 / num_steps
-        dt = torch.tensor(dt, dtype=torch.float32, device=device)
+        def velocity(x, time):
+            return self.denoise_step(state, prefix_pad_masks, past_key_values, x, time)
 
-        x_t = noise
-        time = torch.tensor(1.0, dtype=torch.float32, device=device)
+        return noise, velocity
+
+    @staticmethod
+    def _integrate(noise, num_steps, advance):
+        dt = torch.tensor(-1.0 / num_steps, dtype=torch.float32, device=noise.device)
+        time = torch.tensor(1.0, dtype=torch.float32, device=noise.device)
+        x = noise
         while time >= -dt / 2:
-            expanded_time = time.expand(bsize)
-            with torch.set_grad_enabled(rtc_prefix is not None):
-                if rtc_prefix is not None:
-                    x_t = x_t.detach().requires_grad_(True)
-                v_t = self.denoise_step(state, prefix_pad_masks, past_key_values, x_t, expanded_time)
-                if rtc_prefix is not None:
-                    clean = x_t - time * v_t
-                    residual = rtc_weights * (rtc_prefix - clean.detach())
-                    correction, = torch.autograd.grad(clean, x_t, grad_outputs=residual)
-                    gain = ((time.square() + (1 - time).square()) / (time * (1 - time)).clamp_min(1e-8)).clamp_max(5)
-                    v_t = v_t - gain * correction
+            x = advance(x, time, dt)
+            time = time + dt
+        return x
 
-            # Euler step - use new tensor assignment instead of in-place operation
-            x_t = x_t + dt * v_t
-            time += dt
-        return x_t
+    @torch.no_grad()
+    def sample_actions(self, device, observation, noise=None, num_steps=10):
+        noise, velocity = self._sampling_context(device, observation, noise)
+
+        def advance(x, time, dt):
+            return x + dt * velocity(x, time.expand(x.shape[0]))
+
+        return self._integrate(noise, num_steps, advance)
+
+    @torch.no_grad()
+    def sample_actions_rtc(self, device, observation, *, rtc_prefix, rtc_weights, noise=None, num_steps=10):
+        """Guide each flow step toward the overlapping plan using a vector-Jacobian product."""
+        noise, velocity = self._sampling_context(device, observation, noise)
+
+        def advance(x, time, dt):
+            with torch.enable_grad():
+                x = x.detach().requires_grad_(True)
+                v = velocity(x, time.expand(x.shape[0]))
+                clean = x - time * v
+                residual = rtc_weights * (rtc_prefix - clean.detach())
+                correction, = torch.autograd.grad(clean, x, grad_outputs=residual)
+            gain = ((time.square() + (1 - time).square()) / (time * (1 - time)).clamp_min(1e-8)).clamp_max(5)
+            return x + dt * (v - gain * correction)
+
+        return self._integrate(noise, num_steps, advance)
+
+    @torch.no_grad()
+    def sample_actions_ttrtc(self, device, observation, *, rtc_prefix, rtc_delay, noise=None, num_steps=10):
+        """Hold the committed prefix at clean time and integrate only the learned postfix."""
+        noise, velocity = self._sampling_context(device, observation, noise)
+        delay = torch.as_tensor(rtc_delay, device=device).reshape(-1, 1).expand(noise.shape[0], 1)
+        fixed = torch.arange(noise.shape[1], device=device) < delay
+        initial = torch.where(fixed[..., None], rtc_prefix, noise)
+
+        def advance(x, time, dt):
+            v = velocity(x, torch.where(fixed, 0.0, time))
+            return torch.where(fixed[..., None], rtc_prefix, x + dt * v)
+
+        return self._integrate(initial, num_steps, advance)
 
     def denoise_step(
         self,

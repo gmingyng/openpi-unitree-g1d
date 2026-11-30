@@ -34,7 +34,11 @@ class Pi0Config(_model.BaseModelConfig):
 
     pytorch_compile_mode: str | None = "max-autotune"
 
+    ttrtc_max_delay: int = 0  # Inclusive training delay in control steps; zero selects standard training.
+
     def __post_init__(self):
+        if self.ttrtc_max_delay and (not self.pi05 or not 0 < self.ttrtc_max_delay < self.action_horizon):
+            raise ValueError("ttRTC requires pi05 and 0 < ttrtc_max_delay < action_horizon")
         if self.max_token_len is None:
             object.__setattr__(self, "max_token_len", 200 if self.pi05 else 48)
         if self.discrete_state_input is None:

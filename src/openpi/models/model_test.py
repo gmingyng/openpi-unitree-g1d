@@ -1,5 +1,7 @@
 from flax import nnx
 import jax
+import jax.numpy as jnp
+import numpy as np
 import pytest
 
 from openpi.models import model as _model
@@ -22,6 +24,31 @@ def test_pi0_model():
 
     actions = nnx_utils.module_jit(model.sample_actions)(key, obs, num_steps=10)
     assert actions.shape == (batch_size, model.action_horizon, model.action_dim)
+
+
+def test_pi05_ttrtc_loss_and_sampling():
+    key = jax.random.key(42)
+    config = pi0_config.Pi0Config(
+        pi05=True, paligemma_variant="dummy", action_expert_variant="dummy",
+        action_horizon=4, ttrtc_max_delay=2,
+    )
+    model = config.create(key)
+    obs, actions = config.fake_obs(2), config.fake_act(2)
+    loss = nnx_utils.module_jit(model.compute_loss)(key, obs, actions)
+    delay = jax.random.randint(jax.random.split(key, 4)[3], (2, 1), 0, 3)
+    assert jnp.isfinite(loss).all()
+    assert jnp.all(jnp.where(jnp.arange(4) < delay, loss == 0, True))
+
+    noise = jax.random.normal(key, actions.shape)
+    prefix = jnp.full_like(actions, 0.75)
+    delays = jnp.array([0, 2])
+    sample = nnx_utils.module_jit(model.sample_actions_ttrtc)
+    result = sample(key, obs, noise=noise, rtc_prefix=prefix, rtc_delay=delays, num_steps=2)
+    alternate = sample(key, obs, noise=noise, rtc_prefix=prefix.at[:, 2:].set(-2), rtc_delay=delays, num_steps=2)
+    np.testing.assert_array_equal(result[1, :2], prefix[1, :2])
+    np.testing.assert_array_equal(result, alternate)
+    unguided = nnx_utils.module_jit(model.sample_actions)(key, obs, noise=noise, num_steps=2)
+    np.testing.assert_allclose(result[0], unguided[0], atol=0.02, rtol=0.02)
 
 
 def test_pi0_lora_model():

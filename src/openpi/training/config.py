@@ -1163,6 +1163,13 @@ _CONFIGS.append(dataclasses.replace(
     ),
 ))
 
+_g1d_full = next(cfg for cfg in _CONFIGS if cfg.name == "pi05_g1d_full")
+_CONFIGS.append(dataclasses.replace(
+    _g1d_full,
+    name="pi05_g1d_full_ttrtc",
+    model=dataclasses.replace(_g1d_full.model, ttrtc_max_delay=10),
+))
+
 if len({config.name for config in _CONFIGS}) != len(_CONFIGS):
     raise ValueError("Config names must be unique.")
 _CONFIGS_DICT = {config.name: config for config in _CONFIGS}

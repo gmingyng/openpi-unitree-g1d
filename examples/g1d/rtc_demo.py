@@ -33,8 +33,9 @@ def sample(noise, desired, prefix, delay):
         raise ValueError("old plan must cover the inference delay")
     weights = np.zeros((len(x), 1))
     weights[:delay] = 1
-    # Simple soft mask: later overlap matters less as the new observation takes over.
-    weights[delay:overlap, 0] = np.linspace(1, 0, overlap - delay + 2)[1:-1]
+    # RTC Eq. 5: later overlap matters less as the new observation takes over.
+    c = np.linspace(1, 0, overlap - delay + 2)[1:-1]
+    weights[delay:overlap, 0] = c * np.expm1(c) / np.expm1(1.0)
     reference = np.zeros_like(x)
     reference[:overlap] = prefix
 

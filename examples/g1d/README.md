@@ -63,7 +63,18 @@ observation["rtc_delay"] = 7
 result = client.infer(observation)  # 在独立于控制循环的推理线程调用
 ```
 
-`rtc_prefix` 形状为 `[K,D]`，要求 `0 <= rtc_delay <= K <= H` 且 `K > 0`。Joint 直接传绝对目标。EEF 客户端需先把旧目标换算到**本次观测的末端位姿**，沿用配置的 `eef_delta_frame` 和绝对夹爪值。模型采样时对延迟覆盖的行使用全权重，对剩余重叠行逐步减弱引导。等待回复时控制循环继续执行旧计划。若回复到达时已过去 `n` 个控制步，从新片段的第 `n` 行（从 0 开始）接续；若 `n >= H`，丢弃过期片段并重新请求。
+`rtc_prefix` 形状为 `[K,D]`，要求 `0 <= rtc_delay <= K <= H` 且 `K > 0`。Joint 直接传绝对目标。EEF 客户端需先把旧目标换算到**本次观测的末端位姿**，沿用配置的 `eef_delta_frame` 和绝对夹爪值。等待回复时控制循环继续执行旧计划。若回复到达时已过去 `n` 个控制步，从新片段的第 `n` 行（从 0 开始）接续；若 `n >= H`，丢弃过期片段并重新请求。
+
+`metadata["g1d"]["rtc_mode"]` 标明服务端采样方式。`vjp` 对前 `rtc_delay` 行使用全权重，对其余重叠行使用指数衰减。`ttrtc` 在每个去噪步固定前 `rtc_delay` 行，从第 `rtc_delay` 行（从 0 开始）生成后续动作。
+
+`pi05_g1d_full_ttrtc` 继承 `pi05_g1d_full` 的数据和初始权重配置。训练时每个样本均匀抽取整数延迟 0～10 步（含两端），前缀使用干净的示范动作，仅后缀参与损失计算。服务使用该配置和对应的 ttRTC checkpoint。
+
+```bash
+uv run scripts/train.py pi05_g1d_full_ttrtc --exp-name=g1d_ttrtc
+uv run python -m examples.g1d.main --config pi05_g1d_full_ttrtc --checkpoint /path/to/ttrtc/checkpoint --rtc
+```
+
+PyTorch 环境需要同步本仓库的 `transformers_replace` 补丁，以支持逐动作行的 adaRMS 条件。
 
 `real_env.create_environment()` 根据配置名加载训练配置和策略，并直接从配置构造网络契约：
 

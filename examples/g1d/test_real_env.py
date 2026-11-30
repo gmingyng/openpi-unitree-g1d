@@ -58,7 +58,22 @@ class G1DRealEnvironmentTest(unittest.TestCase):
             expected = np.full((3, 16), 11 if absolute else 1)
             expected[:, [7, 15]] = 11
             np.testing.assert_array_equal(args[0]["actions"][:3], expected)
-            np.testing.assert_allclose(kwargs["rtc_weights"][:, 0], [1, 2/3, 1/3, 0])
+            overlap = np.array([2/3, 1/3])
+            expected_weights = overlap * (np.exp(overlap) - 1) / (np.e - 1)
+            np.testing.assert_allclose(kwargs["rtc_weights"][:, 0], np.r_[1, expected_weights, 0])
+
+    def test_ttrtc_first_request_and_committed_prefix(self) -> None:
+        policy = mock.Mock()
+        policy.infer.return_value = {"actions": np.zeros((4, 16))}
+        env = environment(policy, rtc=True, ttrtc=True, action_horizon=4)
+        self.assertEqual(env.metadata["g1d"]["rtc_mode"], "ttrtc")
+        obs = observation()
+        env.infer(obs)
+        self.assertEqual(policy.infer.call_args.kwargs, {})
+        for delay in (0, 2):
+            env.infer(dict(obs, rtc_prefix=np.ones((3, 16)), rtc_delay=delay))
+            self.assertEqual(policy.infer.call_args.kwargs, {"rtc_delay": delay})
+            self.assertEqual(policy.infer.call_args.args[0]["actions"].shape, (4, 16))
 
     def test_rtc_delay_must_be_covered_by_prefix(self) -> None:
         obs = observation()

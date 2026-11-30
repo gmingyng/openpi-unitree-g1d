@@ -64,14 +64,27 @@ class Policy(BasePolicy):
             self._sample_actions = nnx_utils.module_jit(model.sample_actions)
             self._rng = rng or jax.random.key(0)
 
+        self._rtc_samplers = {}
+        for method in ("sample_actions_rtc", "sample_actions_ttrtc"):
+            sampler = getattr(model, method, None)
+            if sampler is not None:
+                self._rtc_samplers[method] = sampler if is_pytorch else nnx_utils.module_jit(sampler)
+
     @override
-    def infer(self, obs: dict, *, noise: np.ndarray | None = None, rtc_weights: np.ndarray | None = None) -> dict:  # type: ignore[misc]
+    def infer(  # type: ignore[misc]
+        self, obs: dict, *, noise: np.ndarray | None = None, rtc_weights: np.ndarray | None = None,
+        rtc_delay: int | None = None,
+    ) -> dict:
+        if rtc_delay is not None and rtc_weights is not None:
+            raise ValueError("Choose a hard prefix or VJP guidance per request")
         # Make a copy since transformations may modify the inputs in place.
         inputs = jax.tree.map(lambda x: x, obs)
         inputs = self._input_transform(inputs)
         if rtc_weights is not None:
             padding = inputs["actions"].shape[-1] - rtc_weights.shape[-1]
             inputs["rtc_weights"] = np.pad(rtc_weights, ((0, 0), (0, padding)))
+        if rtc_delay is not None:
+            inputs["rtc_delay"] = np.asarray(rtc_delay, dtype=np.int32)
         if not self._is_pytorch_model:
             # Make a batch and convert to jax.Array.
             inputs = jax.tree.map(lambda x: jnp.asarray(x)[np.newaxis, ...], inputs)
@@ -83,7 +96,13 @@ class Policy(BasePolicy):
 
         # Prepare kwargs for sample_actions
         sample_kwargs = dict(self._sample_kwargs)
+        sampler = self._sample_actions
+        if rtc_delay is not None:
+            sampler = self._rtc_samplers["sample_actions_ttrtc"]
+            sample_kwargs["rtc_prefix"] = inputs.pop("actions")
+            sample_kwargs["rtc_delay"] = inputs.pop("rtc_delay")
         if rtc_weights is not None:
+            sampler = self._rtc_samplers["sample_actions_rtc"]
             sample_kwargs["rtc_prefix"] = inputs.pop("actions")
             sample_kwargs["rtc_weights"] = inputs.pop("rtc_weights")
         if noise is not None:
@@ -97,7 +116,7 @@ class Policy(BasePolicy):
         start_time = time.monotonic()
         outputs = {
             "state": inputs["state"],
-            "actions": self._sample_actions(sample_rng_or_pytorch_device, observation, **sample_kwargs),
+            "actions": sampler(sample_rng_or_pytorch_device, observation, **sample_kwargs),
         }
         model_time = time.monotonic() - start_time
         if self._is_pytorch_model:

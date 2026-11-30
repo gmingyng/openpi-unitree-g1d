@@ -26,6 +26,7 @@ class G1DRealEnvironment(base_policy.BasePolicy):
         default_prompt: str | None = None,
         eef_delta_frame: Literal["base", "tool"] = "base",
         rtc: bool = False,
+        ttrtc: bool = False,
         absolute_joint_targets: bool = False,
         metadata: dict | None = None,
     ) -> None:
@@ -39,6 +40,7 @@ class G1DRealEnvironment(base_policy.BasePolicy):
         self.action_dim = action_dim
         self.state_dim = state_dim
         self._rtc = rtc
+        self._ttrtc = ttrtc
         self._absolute_joint_targets = absolute_joint_targets
         self._policy = policy
         self._horizon = action_horizon
@@ -47,6 +49,7 @@ class G1DRealEnvironment(base_policy.BasePolicy):
             **(metadata or {}),
             "g1d": {
                 "rtc": rtc,
+                "rtc_mode": ("ttrtc" if ttrtc else "vjp") if rtc else "off",
                 "protocol": "openpi-observation-v1",
                 "state_key": "observation/state",
                 "state_dim": self.state_dim,
@@ -87,10 +90,15 @@ class G1DRealEnvironment(base_policy.BasePolicy):
                 prefix[:, :7] -= inputs["observation/state"][-16:-9]
                 prefix[:, 8:15] -= inputs["observation/state"][-8:-1]
             inputs["actions"] = np.pad(prefix, ((0, self._horizon - len(prefix)), (0, 0)))
-            weights = np.zeros_like(inputs["actions"])
-            weights[:delay] = 1
-            weights[delay:len(prefix)] = np.linspace(1, 0, len(prefix) - delay + 2)[1:-1, None]
-            result = dict(self._policy.infer(inputs, rtc_weights=weights))
+            if self._ttrtc:
+                result = dict(self._policy.infer(inputs, rtc_delay=delay))
+            else:
+                weights = np.zeros_like(inputs["actions"])
+                weights[:delay] = 1
+                # RTC Eq. 5, with len(prefix) equal to the available overlap.
+                c = np.linspace(1, 0, len(prefix) - delay + 2)[1:-1, None]
+                weights[delay:len(prefix)] = c * np.expm1(c) / np.expm1(1.0)
+                result = dict(self._policy.infer(inputs, rtc_weights=weights))
         else:
             result = dict(self._policy.infer(inputs))
         result["actions"] = g1d_policy.validate_actions(
@@ -139,6 +147,7 @@ def wrap_policy(policy, train_config, config_name: str, prompt: str | None, *, r
     return G1DRealEnvironment(
         policy,
         rtc=rtc,
+        ttrtc=bool(getattr(train_config.model, "ttrtc_max_delay", 0)),
         absolute_joint_targets=getattr(data_factory, "absolute_joint_targets", False),
         action_space=data_factory.action_space,
         state_dim=data_factory.state_dim,
