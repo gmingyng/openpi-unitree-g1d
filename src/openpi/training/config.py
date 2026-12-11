@@ -799,11 +799,11 @@ _CONFIGS = [
         # dataset. For your own dataset, you can change the repo_id to point to your dataset.
         # Also modify the DataConfig to use the new config you made for your dataset above.
         data=LeRobotG1DJointDataConfig(
-            repo_id="/data/disk40G/zhoumy/datasets/lerobot_scan_demo_v1",
-            state_dim=17,
+            repo_id="/data/disk40G/zhoumy/datasets/bag_obj_v1_lerobot_v3",
+            state_dim=16,
             assets=AssetsConfig(
                 assets_dir="/data/disk40G/zhoumy/openpi/assets/pi05_g1d",
-                asset_id="scan_demo_v1_chunk_delta_joint",
+                asset_id="bag_obj_v1_chunk_delta_joint",
             ),
             grippers_last=True,
             head_image_key="observation.images.cam_left_high",
@@ -826,7 +826,7 @@ _CONFIGS = [
         
         # Below you can define other hyperparameters like the learning rate, number of training steps, etc.
         # Check the base TrainConfig class for a full list of available hyperparameters.
-        num_train_steps=30_000,
+        num_train_steps=8_000,
     ),
 
     TrainConfig(
