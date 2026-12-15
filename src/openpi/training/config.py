@@ -1180,6 +1180,16 @@ _CONFIGS.append(dataclasses.replace(
         assets=dataclasses.replace(_g1d_full.data.assets, asset_id="scan_demo_v1_chunk_delta_joint"),
     ),
 ))
+_CONFIGS.append(dataclasses.replace(
+    _g1d_full,
+    name="pi05_g1d_ttrtc_bag",
+    model=dataclasses.replace(_g1d_full.model, ttrtc_max_delay=10),
+    data=dataclasses.replace(
+        _g1d_full.data,
+        state_dim=16,
+        assets=dataclasses.replace(_g1d_full.data.assets, asset_id="bag_obj_v2_chunk_delta_joint"),
+    ),
+))
 
 if len({config.name for config in _CONFIGS}) != len(_CONFIGS):
     raise ValueError("Config names must be unique.")
