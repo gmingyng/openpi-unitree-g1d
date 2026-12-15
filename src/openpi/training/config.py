@@ -1169,6 +1169,17 @@ _CONFIGS.append(dataclasses.replace(
     name="pi05_g1d_full_ttrtc",
     model=dataclasses.replace(_g1d_full.model, ttrtc_max_delay=10),
 ))
+_CONFIGS.append(dataclasses.replace(
+    _g1d_full,
+    name="pi05_g1d_ttrtc_scan",
+    model=dataclasses.replace(_g1d_full.model, ttrtc_max_delay=10),
+    data=dataclasses.replace(
+        _g1d_full.data,
+        repo_id="/data/disk40G/zhoumy/datasets/lerobot_scan_demo_v1",
+        state_dim=17,
+        assets=dataclasses.replace(_g1d_full.data.assets, asset_id="scan_demo_v1_chunk_delta_joint"),
+    ),
+))
 
 if len({config.name for config in _CONFIGS}) != len(_CONFIGS):
     raise ValueError("Config names must be unique.")
